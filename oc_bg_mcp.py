@@ -56,22 +56,32 @@ TOOLS = [
 ]
 
 def handle(req):
+    """Return the response BODY as a dict, or None to send nothing (notifications).
+    Every non-None return is normalized into the MCP envelope in main() (id+jsonrpc added),
+    so responses are spec-correct: {"jsonrpc":"2.0","id":N,"result":{...}} for success and
+    {"jsonrpc":"2.0","id":N,"error":{...}} for a protocol/method error.
+    A tool-call failure is returned as result.isError=true (that is a valid result, not a
+    protocol error)."""
     method = req.get("method")
     params = req.get("params") or {}
     if method == "initialize":
-        return {"protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "oc_bg", "version": "2.0"}}
+        return {"result": {"protocolVersion": "2024-11-05",
+                           "capabilities": {"tools": {}},
+                           "serverInfo": {"name": "oc_bg", "version": "2.0"}}}
     if method == "notifications/initialized":
         return None
+    if method == "ping":
+        # liveness/health check. opencode sends this after init; returning empty result keeps
+        # the connection healthy. (An error here reads as "server unavailable" -> MCP failed.)
+        return {"result": {}}
     if method == "tools/list":
-        return {"tools": TOOLS}
+        return {"result": {"tools": TOOLS}}
     if method == "tools/call":
         name = params.get("name")
         args = params.get("arguments") or {}
         try:
             if name == "oc_bg_spawn":
-                out = run(["{}".format(args["cmd"])], timeout=15)
+                out = run([args["cmd"]], timeout=15)
             elif name == "oc_bg_agent":
                 out = run(["-agent", args["prompt"]], timeout=15)
             elif name == "oc_bg_msg":
@@ -89,13 +99,13 @@ def handle(req):
             elif name == "oc_bg_list":
                 out = run(["-list"], timeout=10)
             else:
-                return {"result": {"isError": True,
-                        "content": [{"type": "text", "text": f"unknown tool {name}"}]}}
+                return {"result": {"content": [{"type": "text",
+                        "text": f"unknown tool {name}"}], "isError": True}}
             return {"result": {"content": [{"type": "text", "text": out}]}}
         except Exception as e:
-            return {"result": {"isError": True,
-                    "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}]}}
-    return {"result": {"isError": True, "content": [{"type": "text", "text": f"unhandled method {method}"}]}}
+            return {"result": {"content": [{"type": "text",
+                    "text": f"{type(e).__name__}: {e}"}], "isError": True}}
+    return {"error": {"code": -32601, "message": f"unhandled method {method}"}}
 
 def main():
     for line in sys.stdin:
@@ -109,7 +119,9 @@ def main():
         resp = handle(req)
         if resp is None:
             continue
+        # MCP response envelope: {"jsonrpc":"2.0","id":N,"result":{...}} or {"error":{...}}.
         resp["id"] = req.get("id")
+        resp["jsonrpc"] = "2.0"
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 
