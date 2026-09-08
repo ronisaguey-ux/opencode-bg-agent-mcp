@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# oc_bg v2 — DETACHED background worker (new session) with FULL control.
+#  Non-blocking: returns OCBG_ID immediately; parent keeps working.
+#  Control: -msg (send stdin), -pause, -resume, -kill, -log, -status, -list
+#
+#  Portable paths (override via env):
+#    OC_BG_STATE_DIR  where job state lives           (default $HOME/.local/state/oc_bg)
+#    OC_BG_CHILD      path to oc_bg_child.sh          (default: sibling of this script)
+#
+# Usage:
+#   oc_bg '<command>'                    start; prints OCBG_ID= PID= PGID= LOG= CTRL=
+#   oc_bg -msg <id> 'text'               write a line to the job's stdin
+#   oc_bg -pause <id> | -resume <id>     SIGSTOP/SIGCONT the whole proc group
+#   oc_bg -kill <id>                     SIGTERM then SIGKILL the group
+#   oc_bg -log <id>                      print job output so far
+#   oc_bg -status <id> | -list           check job (alive/stopped/exited)
+set -euo pipefail
+DIR="${OC_BG_STATE_DIR:-$HOME/.local/state/oc_bg}"
+SOURCE="${BASH_SOURCE[0]}"
+SELF="${OC_BG_CHILD:-$(cd "$(dirname "$SOURCE")" && pwd)/oc_bg_child.sh}"
+mkdir -p "$DIR"
+
+alive(){ kill -0 "$1" 2>/dev/null; }
+stopped(){ grep -q ' T ' /proc/"$1"/stat 2>/dev/null; }
+
+case "${1:-}" in
+  -list)
+    for f in "$DIR"/*.cmd; do
+      [ -e "$f" ] || continue
+      id=$(basename "$f"); id=${id%.cmd}
+      pid=$(cat "$DIR/$id.pid" 2>/dev/null || echo "?")
+      pg=$(cat "$DIR/$id.pgid" 2>/dev/null || echo "?")
+      st=exited; alive "$pid" && st=running; stopped "$pid" && st=stopped
+      printf "id=%s pid=%s pgid=%s state=%s cmd=%s\n" "$id" "$pid" "$pg" "$st" "$(cat "$f")"
+    done
+    exit 0;;
+  -status)
+    id="${2:?}"; pid=$(cat "$DIR/$id.pid" 2>/dev/null || echo "?")
+    pg=$(cat "$DIR/$id.pgid" 2>/dev/null || echo "?")
+    st=exited; alive "$pid" && st=running; stopped "$pid" && st=stopped
+    echo "id=$id pid=$pid pgid=$pg state=$st"; exit 0;;
+  -msg)
+    id="${2:?}"; txt="${3:?}"
+    f="$DIR/$id.in"; [ -p "$f" ] || { echo "no ctrl fifo (job exited?)"; exit 1; }
+    timeout 3 bash -c "printf '%s\n' \"\$1\" > \"$f\"" _ "$txt" 2>/dev/null && echo "sent->$id" || { echo "blocked/err"; exit 1; }
+    exit 0;;
+  -pause)
+    id="${2:?}"; pg=$(cat "$DIR/$id.pgid" 2>/dev/null || echo "?"); [ "$pg" != "?" ] && kill -STOP -"$pg" && echo "PAUSED $id (group $pg)"; exit 0;;
+  -resume)
+    id="${2:?}"; pg=$(cat "$DIR/$id.pgid" 2>/dev/null || echo "?"); [ "$pg" != "?" ] && kill -CONT -"$pg" && echo "RESUMED $id (group $pg)"; exit 0;;
+  -kill)
+    id="${2:?}"; pg=$(cat "$DIR/$id.pgid" 2>/dev/null || echo "?")
+    [ "$pg" != "?" ] && kill -TERM -"$pg" 2>/dev/null; sleep 1
+    [ "$pg" != "?" ] && kill -KILL -"$pg" 2>/dev/null || true
+    echo "KILLED $id"; exit 0;;
+  -log)
+    id="${2:?}"; cat "$DIR/$id.log" 2>/dev/null; exit 0;;
+  # -agent <prompt>: spawn the work as a FRESH headless `opencode run` session using the exact
+  #   config (all MCPs/skills/agent prompt). Wrapped with a hard boundary so the child NEVER
+  #   spawns its own subagents / child sessions / further oc_bg workers.
+  -agent)
+    AGENT=1; PROMPT="${2:?usage: oc_bg -agent '<prompt>'}";;
+esac
+
+if [ "${AGENT:-0}" = "0" ]; then
+  cmd="${1:?usage: oc_bg '<command>'}"
+else
+  cmd="$PROMPT"
+fi
+id=$(date +%s%N)
+: > "$DIR/$id.pid"; : > "$DIR/$id.pgid"
+mkfifo "$DIR/$id.in"
+# Launch detached child script in a NEW session (session + pg leader = path to whole-group control).
+if [ "${AGENT:-0}" = "0" ]; then
+  setsid bash "$SELF" "$cmd" "$id" >"$DIR/$id.log" 2>&1 < /dev/null &
+else
+  setsid bash "$SELF" -A "$cmd" "$id" >"$DIR/$id.log" 2>&1 < /dev/null &
+fi
+echo "${AGENT:-0}:$cmd" > "$DIR/$id.cmd"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s "$DIR/$id.pid" ] && break; sleep 0.1; done
+echo "OCBG_ID=$id PID=$(cat "$DIR/$id.pid" 2>/dev/null||echo ?) PGID=$(cat "$DIR/$id.pgid" 2>/dev/null||echo ?) LOG=$DIR/$id.log CTRL=$DIR/$id.in"

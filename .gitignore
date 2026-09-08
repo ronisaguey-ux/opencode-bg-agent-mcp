@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.log
+# job-state dirs (should never be committed)
+*.pid
+*.pgid
+*.cmd
+*.in
+fake_opencode
